@@ -39,6 +39,7 @@ var
 
 const
   SAVEFILE='farmgame.sav';
+  WONFILE='farmgame.won';   // existe depois que a Crystal Rose foi encontrada
   SAVEVERSION=1;
   AUTOSAVE_INTERVAL=60;  // segundos
 
@@ -50,6 +51,25 @@ procedure timecount; forward;
 function savepath:string;
 begin
   savepath:=ExtractFilePath(ParamStr(0))+SAVEFILE;
+end;
+
+function wonpath:string;
+begin
+  wonpath:=ExtractFilePath(ParamStr(0))+WONFILE;
+end;
+
+procedure markwon;
+var
+  f:TextFile;
+begin
+  try
+    AssignFile(f,wonpath);
+    Rewrite(f);
+    WRITELN(f,'The Crystal Rose was found.');
+    CloseFile(f);
+  except
+    // sem permissao de escrita: so a abertura nao muda
+  end;
 end;
 
 function Contains(const s,sub:string):boolean;
@@ -892,6 +912,7 @@ begin
             readln();
             // partida terminada: o proximo jogo comeca do zero
             if FileExists(savepath) then DeleteFile(savepath);
+            markwon;
             gameloop:=false;
             opening(gameloop);
 end;
@@ -1239,41 +1260,122 @@ begin
   itemlist[12].quantity:=0;
   itemlist[12].color:=LightMagenta;
 end;
-procedure opening(var gamemode:boolean);
+const
+  TITLE:array[0..5] of string=(
+    ' ________                                ______',
+    '|_   __  |                             .'' ___  |',
+    '  | |_ \_|,--.   _ .--.  _ .--..--.   / .''   \_|  ,--.   _ .--..--.  .---.',
+    '  |  _|  `''_\ : [ `/''`\][ `.-. .-. |  | |   ____ `''_\ : [ `.-. .-. |/ /__\\',
+    ' _| |_   // | |, | |     | | | | | |  \ `.___]  |// | |, | | | | | || \__.,',
+    '|_____|  \''-;__/[___]   [___||__||__]  `._____.'' \''-;__/[___||__||__]''.__.''');
+  // degrade do amarelo ao verde, usado depois de zerar o jogo
+  TITLECOLOR:array[0..5] of byte=(Yellow,Yellow,LightGreen,LightGreen,Green,Green);
+  PLANTROW=17;   // linha das copas; o chao fica em PLANTROW+2
+
+procedure seg(x,y:integer; c:byte; const s:string);
 begin
+  gotoXY(x,y);
+  TextColor(c);
+  WRITE(s);
+end;
+
+// chao de cada uma das 6 plantas (fixo)
+procedure drawplantground;
+var
+  k,x,y:integer;
+begin
+  y:=PLANTROW+2;
+  for k:=0 to 5 do
+  begin
+    x:=4+k*12;
+    case k of
+      0,5: begin seg(x,y,DarkGray,'____'); seg(x+4,y,Green,'V'); seg(x+5,y,DarkGray,'____'); end;
+      1:   begin seg(x,y,DarkGray,'___'); seg(x+3,y,Green,'VVV'); seg(x+6,y,DarkGray,'___'); end;
+      2:   begin seg(x,y,DarkGray,'__'); seg(x+2,y,LightGreen,'O'); seg(x+3,y,Green,'&.&o'); seg(x+7,y,DarkGray,'__'); end;
+      3,4: begin seg(x,y,DarkGray,'___'); seg(x+3,y,Brown,'/V\'); seg(x+6,y,DarkGray,'___'); end;
+    end;
+  end;
+end;
+
+// copas das plantas; "frame" faz elas balancarem com o vento
+procedure drawplants(frame:integer);
+const
+  SWAY:array[0..3] of integer=(0,1,0,-1);
+var
+  k,x,o,y:integer;
+begin
+  y:=PLANTROW;
+  o:=SWAY[frame mod 4];
+  for k:=0 to 5 do
+  begin
+    x:=4+k*12;
+    seg(x-1,y,Black,'           ');
+    seg(x-1,y+1,Black,'           ');
+    case k of
+      0: begin  // strawberry
+           seg(x+3+o,y,Red,'OOO');
+           seg(x+3+o,y+1,Green,'V'); seg(x+4+o,y+1,Red,'O'); seg(x+5+o,y+1,Green,'V');
+         end;
+      1: begin  // corn
+           seg(x+3+o,y,Yellow,'000');
+           seg(x+3,y+1,Green,'|||');
+         end;
+      2: begin  // watermelon: folhas rasteiras
+           if o<>0 then seg(x+4+o,y+1,Green,'&') else seg(x+3,y+1,Green,'. .');
+         end;
+      3: begin  // mango
+           seg(x+2+o,y,Green,'{   }');
+           seg(x+3+o,y+1,Red,'*'); seg(x+4+o,y+1,Brown,'I'); seg(x+5+o,y+1,Green,'*');
+         end;
+      4: begin  // passionfruit
+           seg(x+1+o,y,Magenta,'{     }');
+           seg(x+2+o,y+1,Yellow,'**'); seg(x+4+o,y+1,Brown,'I'); seg(x+5+o,y+1,Yellow,'**');
+         end;
+      5: begin  // crystal rose
+           seg(x+3+o,y,Magenta,'<o>');
+           seg(x+4,y+1,LightMagenta,'|');
+         end;
+    end;
+  end;
+  TextColor(White);
+end;
+
+procedure opening(var gamemode:boolean);
+var
+  k,frame:integer;
+  won:boolean;
+begin
+  won:=FileExists(wonpath);
   Textcolor(White);
   ClrScr;
   gotoXY(1,7);
-  WRITELN(' ________                                ______');
-  delay(300);
-  WRITELN('|_   __  |                             .'' ___  |');
-  delay(300);
-  WRITELN('  | |_ \_|,--.   _ .--.  _ .--..--.   / .''   \_|  ,--.   _ .--..--.  .---.');
-  delay(300);
-  WRITELN('  |  _|  `''_\ : [ `/''`\][ `.-. .-. |  | |   ____ `''_\ : [ `.-. .-. |/ /__\\');
-  delay(300);
-  WRITELN(' _| |_   // | |, | |     | | | | | |  \ `.___]  |// | |, | | | | | || \__.,');
-  delay(300);
-  WRITELN('|_____|  \''-;__/[___]   [___||__||__]  `._____.'' \''-;__/[___||__||__]''.__.''');
-  delay(1000);
+  for k:=0 to 5 do
+  begin
+    if won then TextColor(TITLECOLOR[k]) else TextColor(White);
+    WRITELN(TITLE[k]);
+    if k<5 then delay(300) else delay(1000);
+  end;
+  TextColor(White);
 
   if gamemode then
   begin
+    if won then drawplantground;
+    frame:=0;
     While gameloop do
     begin
-      Textcolor(White);
+      if won then drawplants(frame);
       gotoXY(20,23);
+      // pisca a cada 500 ms; o laco roda a cada 250 ms para as plantas
+      if (frame div 2) mod 2=0 then Textcolor(White) else Textcolor(Black);
       WRITE('Press any key to start!');
+      Textcolor(White);
       if Keypressed then
       begin
         while KeyPressed do ReadKey;   // consome a tecla
         exit;
       end;
-      delay(500);
-      Textcolor(black);
-      gotoXY(20,23);
-      WRITE('Press any key to start!');
-      delay(500);
+      delay(250);
+      frame:=frame+1;
     end;
     gameloop:=true;
   end

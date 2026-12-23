@@ -65,9 +65,11 @@ The game doesn't tell you how to find it. Try growing different crops at the
 same time.
 
 <details>
-<summary>Spoiler: what the rose looks like</summary>
+<summary>Spoiler: what the rose looks like, and your reward</summary>
 <br>
 <p align="center"><img src="docs/img/secret.png" alt="ASCII art of the Crystal Rose" width="360"></p>
+<p>Once you've found it, the title screen changes for good: the title turns from yellow to green and the farm's six crops sway below it.</p>
+<p align="center"><img src="docs/img/title-cleared.png" alt="Colored Farm Game title with six crops below it" width="480"></p>
 </details>
 
 ## Saving
@@ -115,6 +117,12 @@ fpc -O2 -Cr -Co farmgame.lpr
 Release builds use `-O2` and remove debug symbols. They keep range and overflow
 checks on, so a bug stops the game with an error message instead of corrupting
 memory.
+
+## Changes in 2.1
+
+- After you find the Crystal Rose, the title screen is shown in color, with
+  animated crops below it. The game remembers this in a small
+  `farmgame.won` file next to the game.
 
 ## Changes in 2.0
 
