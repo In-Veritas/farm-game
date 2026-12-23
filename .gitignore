@@ -1,0 +1,15 @@
+# build output
+lib/
+backup/
+farmgame
+*.exe
+*.o
+*.ppu
+*.compiled
+
+# Lazarus session files
+*.lps
+
+# player saves
+farmgame.sav
+farmgame.sav.tmp

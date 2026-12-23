@@ -1,5 +1,6 @@
-program GabNab;
-uses crt,sysutils,unicodedata,character,DateUtils;
+program FarmGame;
+{$mode objfpc}{$H+}
+uses crt,sysutils;
 type
   crop = record
       name: string;
@@ -29,14 +30,100 @@ var
   croplist:array[1..6] of crop;
   itemlist:array[1..12] of item;
   bag:array[1..10] of item;
-  clock:integer;
-  timenow:string;
-  timer:string;
-  anim,gold:integer;
+  starttick:QWord;      // momento em que a partida comecou (ms)
+  lastsec:Int64;        // ultimo segundo ja processado
+  lastautosave:Int64;   // segundo em que o ultimo autosave foi feito
+  anim:integer;
+  gold:Int64;
+  gamewon:boolean;
+
+const
+  SAVEFILE='farmgame.sav';
+  SAVEVERSION=1;
+  AUTOSAVE_INTERVAL=60;  // segundos
 
 
 procedure statuscheck; forward;
 procedure opening(var gamemode:boolean); forward;
+procedure timecount; forward;
+
+function savepath:string;
+begin
+  savepath:=ExtractFilePath(ParamStr(0))+SAVEFILE;
+end;
+
+function Contains(const s,sub:string):boolean;
+begin
+  Contains:=Pos(sub,s)>0;
+end;
+
+procedure drawtimer;
+begin
+  gotoXY(72,10);
+  TextColor(White);
+  WRITE(Format('%.2d:%.2d',[lastsec div 60,lastsec mod 60]));
+end;
+
+// Leitura de linha nao-bloqueante: o relogio e as plantas continuam
+// andando enquanto o jogador digita (readln congelava o tempo).
+function readinput:string;
+var
+  sx,sy:integer;
+  c:char;
+  s:string;
+begin
+  s:='';
+  sx:=WhereX; sy:=WhereY;
+  TextColor(White);
+  while true do
+  begin
+    if KeyPressed then
+    begin
+      c:=ReadKey;
+      case c of
+        #0: ReadKey;                      // tecla estendida (setas etc.)
+        #13,#10: break;
+        #8,#127: if length(s)>0 then
+                 begin
+                   SetLength(s,length(s)-1);
+                   gotoXY(sx+length(s),sy); WRITE(' ');
+                 end;
+        #32..#126: if length(s)<40 then
+                   begin
+                     s:=s+c;
+                     gotoXY(sx+length(s)-1,sy); WRITE(c);
+                   end;
+      end;
+    end
+    else
+    begin
+      timecount;
+      if gamewon then
+      begin
+        s:='';                            // a Crystal Rose ficou pronta:
+        break;                            // volta pro loop principal
+      end;
+      TextColor(White);
+      gotoXY(sx+length(s),sy);
+      Delay(20);                          // evita 100% de CPU
+    end;
+  end;
+  gotoXY(1,sy+1);
+  readinput:=s;
+end;
+
+// Le "x,y" (ou "x y") com x,y em 1..3
+function parsecoords(input:string; out x,y:integer):boolean;
+begin
+  parsecoords:=false;
+  x:=0; y:=0;
+  input:=StringReplace(Trim(input),' ',',',[rfReplaceAll]);
+  if (length(input)<>3) or not (input[2] in [',',';','.']) then exit;
+  if not (input[1] in ['1'..'3']) or not (input[3] in ['1'..'3']) then exit;
+  x:=ord(input[1])-ord('0');
+  y:=ord(input[3])-ord('0');
+  parsecoords:=true;
+end;
 procedure draw;
 begin
   ClrScr();
@@ -59,7 +146,7 @@ begin
   gotoxy(40,11);
   WRITELN('|_____________________________________|');
   gotoXY(40,1);
-  WRITE('Welcome to Gab n Ab farm!');
+  WRITE('Welcome to the Farm Game!');
   gotoXY(40,3);
   WRITE('Type "Plant" to plant a plant in your plentyful plantation');
   gotoXY(40,4);
@@ -69,9 +156,9 @@ begin
   gotoXY(40,6);
   WRITE('Type "Buy" to enter the shop');
   gotoxy(40,7);
-  WRITE('Type "Quit to leave the farm');
+  WRITE('Type "Quit" to leave the farm');
   gotoxy(40,8);
-  WRITE('Itens                             Gold: ');
+  WRITE('Items                             Gold: ');
   TextColor(Yellow);
   WRITE(gold);
   Textcolor(White);
@@ -91,7 +178,7 @@ begin
   WRITELN('                                                                                                            ');
   gotoxy(40,25);
   Textcolor(Magenta);
-  WRITE('Theres a rumor going around of a Crystal Rose');
+  WRITE('There''s a rumor going around of a Crystal Rose');
   gotoxy(40,26);
   WRITE('that only the most skilled farmers manage to find...');
   Textcolor(White);
@@ -126,6 +213,7 @@ begin
   end;
   gotoXY(40,11+j);
   WRITE('|_____________________________________|');
+  drawtimer;
 end;
 
 procedure update;
@@ -148,115 +236,71 @@ begin
   gotoxy(1,18);
 end;
 
-function valid_plant(var input:string):boolean;
+// Devolve o indice da semente (em itemlist) se o jogador tiver uma, senao 0.
+// Aceita "strawberry" ou "strawberryseed".
+function valid_plant(const input:string):integer;
 var
   i:integer;
+  name:string;
 begin
-     valid_plant:=false;
-     for i:=1 to Length(itemlist) do
-     begin
-       if itemlist[i].name=Lowercase(Trim(input))then
-       begin
-         if (itemlist[i].name.contains('seed'))AND(itemlist[i].quantity>0) then
-           begin
-                itemlist[i].quantity:=itemlist[i].quantity-1;
-                valid_plant:=True;
-                exit;
-           end
-           else if ((itemlist[i+1].name.contains('seed'))AND(itemlist[i+1].quantity>0)AND(itemlist[i+1].name.contains(copy(input,1,4))))then
-           begin
-                  itemlist[i+1].quantity:=itemlist[i+1].quantity-1;
-                  valid_plant:=True;
-                  exit;
-           end;
-       end;
-     end;
-
+  valid_plant:=0;
+  name:=Lowercase(Trim(input));
+  if name='' then exit;
+  if not Contains(name,'seed') then name:=name+'seed';
+  for i:=1 to length(itemlist) do
+    if (itemlist[i].name=name) and (itemlist[i].quantity>0) then
+    begin
+      valid_plant:=i;
+      exit;
+    end;
 end;
 
 
 procedure planting;
 var
-  x,y:integer;
-  input,coords:string;
-  invalid:boolean;
- var
-   i:integer;
+  x,y,seed,i,crop:integer;
+  input:string;
+begin
+  WRITELN('Insert plant name:');
+  input:=readinput;
+  if gamewon then exit;
+  seed:=valid_plant(input);
+  if seed=0 then
   begin
-  invalid:=True;
+    TextColor(Red);
+    WRITELN('Invalid name for plant, please try again!(You need seeds to plant)');
+    TextColor(White);
+    delay(1000);
+    exit;
+  end;
+  // a semente itemlist[seed] corresponde ao fruto itemlist[seed-1]
+  crop:=0;
+  for i:=1 to length(croplist) do
+    if croplist[i].name=itemlist[seed-1].name then crop:=i;
+  if crop=0 then exit;
 
-    while invalid do
-    begin
-       WRITELN('Insert plant name:');
-       READLN(input);
-       if valid_plant(input) then
-       begin
-            invalid:=False;
-       end
-       else
-       begin
-            WRITELN('Invalid name for plant, please try again!(You need seeds to plant)');
-       end;
-    end;
-    invalid:=True;
-    while Invalid do
-    begin
-      WRITELN('Insert plant location[x,y coordiantes, ex: 1,3]');
-      readln(coords);
-      IF (IsNumber(trim(coords)[1])) AND (isnumber(trim(coords)[3])) THEN
-      begin
-        x:=StrToInt(trim(coords)[1]);
-        y:=StrToInt(trim(coords)[3]);
-        invalid:=False;
-        if not(((x<>1) and (x<>2) and (x<>3))OR((y<>1) AND (y<>2) AND (y<>3))) THEN
-        begin
-          invalid:= False;
-        end;
-        if garden[x,y].active then
-        begin
+  WRITELN('Insert plant location[x,y coordinates, ex: 1,3]');
+  input:=readinput;
+  if gamewon then exit;
+  if not parsecoords(input,x,y) then
+  begin
+    TextColor(Red);
+    WRITELN('Invalid Input, Please try again.');
+    TextColor(White);
+    delay(1000);
+    exit;
+  end;
+  if garden[x,y].active then
+  begin
+    textcolor(Red);
+    WRITELN('This land is already filled!');
+    textcolor(white);
+    delay(1000);
+    exit;
+  end;
 
-          gotoXY(1,18);
-          WRITELN('                    ');
-          gotoXY(1,19);
-          textcolor(Red);
-          WRITELN('This land is already filled!');
-          gotoXY(1,19);
-          delay(500);
-          textcolor(Yellow);
-          WRITELN('This land is already filled!');
-          gotoXY(1,19);
-          delay(500);
-          textcolor(Red);
-          WRITELN('This land is already filled!');
-          delay(200);
-          textcolor(white);
-          invalid:=True;
-          update;
-        end;
-      end;
-      if invalid=true then
-      begin
-        update;
-        gotoXY(1,20);
-        WRITELN('                                                   ');
-        gotoXY(1,21);
-        WRITELN('Invalid Input, Please try again.');
-        gotoXY(1,22);
-        WRITELN('                                                   ');
-        gotoXY(1,23);
-        WRITELN('                                                   ');
-        gotoXY(1,24);
-        WRITELN('                                                   ');
-        gotoXY(1,25);
-        WRITELN('                                                   ');
-
-      end;
-    end;
-
-    for i:=1 to length(croplist) do
-    begin
-      if croplist[i].name.contains(lowercase(trim(Copy(input,1,5)))) then
-      begin
+  itemlist[seed].quantity:=itemlist[seed].quantity-1;
+  i:=crop;
            update;
            garden[x, y]:=croplist[i];
            gotoXY(6+(y-1)*11,5*x);
@@ -301,15 +345,9 @@ var
            WRITELN('                                      ');
            gotoXY(1,18);
            delay(500);
-           update;
-
-
-        exit;
-      end;
-    end;
 end;
 
-procedure clear_plot(var y,x:integer);
+procedure clear_plot(y,x:integer);
 begin
   garden[y,x].active:=False;
   gotoXY(((x-1)*11)+1,y*5-4);
@@ -325,17 +363,16 @@ begin
   WRITE('|_________|');
   delay(300);
   Textcolor(DarkGray);
-  gotoXY(((x-1)*11)+1,y+4);
+  gotoXY(((x-1)*11)+1,y*5-4);
   WRITE(' _________ ');
-  gotoXY(((x-1)*11)+1,y+5);
+  gotoXY(((x-1)*11)+1,y*5-3);
   WRITE('|         |');
-  gotoXY(((x-1)*11)+1,y+6);
+  gotoXY(((x-1)*11)+1,y*5-2);
   WRITE('|         |');
-  gotoXY(((x-1)*11)+1,y+7);
+  gotoXY(((x-1)*11)+1,y*5-1);
   WRITE('|         |');
-  gotoXY(((x-1)*11)+1,y+8);
+  gotoXY(((x-1)*11)+1,y*5);
   WRITE('|_________|');
-   update;
    TextColor(Green);
    gotoXY(1,18);
    WRITELN('Crop harvested!');
@@ -348,18 +385,9 @@ begin
    gotoXY(1,18);
   gotoXY(1,17);
   Textcolor(White);
-  update;
 end;
 procedure animation(var crop_id,i,j:integer);
 begin
-  if anim=0 then
-  begin
-    anim:=1
-  end
-  else
-  begin
-    anim:=0;
-  end;
   if crop_id=1 then
   begin
       if (garden[i,j].timeleft >= garden[i,j].growth div 2)then
@@ -450,13 +478,13 @@ begin
         end
         else if (garden[i,j].timeleft=0)AND(garden[i,j].active) then
           begin
-            delay(100);
+            
             gotoXY(5+(j-1)*11,5*i);
             Textcolor(Green);
             write('VVV');
             gotoXY(5+(j-1)*11,5*i-1);
             WRITE('|||');
-            delay(100);
+            
             Textcolor(Yellow);
             gotoXY(5+(j-1)*11,5*i-2);
             WRITE('000');
@@ -572,13 +600,13 @@ begin
           begin
             gotoXY(5+(j-1)*11,5*i-1);
             WRITE('   ');
-            delay(100);
+            
           end;
           Textcolor(White);
         end
         else if (garden[i,j].timeleft=0)AND(garden[i,j].active) then
           begin
-            delay(100);
+            
             gotoXY(5+(j-1)*11,5*i);
             Textcolor(Brown);
             write('/V\');
@@ -601,7 +629,7 @@ begin
             begin
             Textcolor(Green);
             gotoXY(5+(j-1)*11,5*i);
-            delay(100);
+            
             WRITE('/V\');
             Textcolor(White);
             end
@@ -651,7 +679,7 @@ begin
         end
         else if (garden[i,j].timeleft=0)AND(garden[i,j].active) then
           begin
-            delay(100);
+            
             gotoXY(5+(j-1)*11,5*i);
             Textcolor(Brown);
             write('/V\');
@@ -680,7 +708,7 @@ begin
             begin
               Textcolor(Green);
               gotoXY(6+(j-1)*11,5*i);
-              delay(100);
+              
               WRITE('V');
               gotoXY(5+(j-1)*11,5*i);
               TEXTcolor(DarkGray);
@@ -721,12 +749,51 @@ begin
           begin
             gotoXY(5+(j-1)*11,5*i-2);
             WRITE('   ');
-            delay(100);
+            
           end;
           Textcolor(White);
         end
         else if (garden[i,j].timeleft=0)AND(garden[i,j].active) then
           begin
+            gamewon:=true;   // a vitoria roda no loop principal
+
+
+
+          end;
+        if (garden[i,j].timeleft >= garden[i,j].growth div 2)then
+        begin
+            if anim=1 then
+            begin
+            Textcolor(Green);
+            gotoXY(6+(j-1)*11,5*i);
+            
+            WRITE('V');
+            gotoXY(6+(j-1)*11,5*i-1);
+            TextColor(LightMagenta);
+            WRITE('|');
+
+            Textcolor(White);
+            end
+            else
+            begin
+              Textcolor(Green);
+              gotoXY(6+(j-1)*11,5*i);
+              
+              WRITE('V');
+              gotoXY(6+(j-1)*11,5*i-1);
+              TEXTcolor(DarkGray);
+              WRITE(' ');
+              Textcolor(White);
+              end;
+        end;
+
+  end;
+
+end;
+
+
+procedure victory;
+begin
             delay(100);
             ClrScr;
             gotoXY(10,1);
@@ -801,7 +868,7 @@ begin
             WRITELN('                      ::');
             delay(5000);
             Textcolor(White);
-            gotoxy(1,80);
+            gotoxy(1,45);
             WRITELN(',---------..---.  .---.   ____   ,---.   .--.--.   .--.    .-"""-.          ________    ,-----.   .-------.            ');
             WRITELN('\          |   |  |_ _| ."  __ `.|    \  |  |  | _/  /    / _     \        |        | ."  .-,  ". |  _ _   \           ');
             WRITELN(' `--.  ,---|   |  ( " )/   "  \  |  ,  \ |  | (`" ) /    (`" )/`--"        |   .----"/ ,-.|  \ _ \| ( " )  |           ');
@@ -821,44 +888,13 @@ begin
             WRITELN('|   |     `-"`-"|___|  _( )_  |   `-"  /     |   ||  (_,_)\  |\  `-"`   | ');
             WRITELN('/   )      |        \ (_ o _) /\      /      |   ||  |    |  | \        /  ');
             WRITELN('`---"      `--------`".(_,_)."  `-..-"       "---""--"    "--"  `"-...-"   ');
+            while KeyPressed do ReadKey;
             readln();
+            // partida terminada: o proximo jogo comeca do zero
+            if FileExists(savepath) then DeleteFile(savepath);
             gameloop:=false;
             opening(gameloop);
-
-
-
-          end;
-        if (garden[i,j].timeleft >= garden[i,j].growth div 2)then
-        begin
-            if anim=1 then
-            begin
-            Textcolor(Green);
-            gotoXY(6+(j-1)*11,5*i);
-            delay(100);
-            WRITE('V');
-            gotoXY(6+(j-1)*11,5*i-1);
-            TextColor(LightMagenta);
-            WRITE('|');
-
-            Textcolor(White);
-            end
-            else
-            begin
-              Textcolor(Green);
-              gotoXY(6+(j-1)*11,5*i);
-              delay(100);
-              WRITE('V');
-              gotoXY(6+(j-1)*11,5*i-1);
-              TEXTcolor(DarkGray);
-              WRITE(' ');
-              Textcolor(White);
-              end;
-        end;
-
-  end;
-
 end;
-
 
 procedure statuscheck;
 var
@@ -906,89 +942,204 @@ begin
   begin
     if crystal='ROSE!' then
     begin
-      rosefound:=True;
+      // so marca como encontrada se houver um canteiro livre para ela
       for i:=1 to 3 do
-      begin
-      for j:=1 to 3 do
-      begin
+        for j:=1 to 3 do
           if not(garden[i,j].active) then
           begin
              garden[i, j]:=croplist[6];
              garden[i,j].active:=True;
-             crystal:='HHHHHH';
+             rosefound:=True;
              exit;
           end;
-          if crystal='HHHHHH' then
-          begin
-            exit;
-          end;
-      end;
-      end;
     end;
   end;
 
 end;
 
-procedure timecount;
+{ ---------- Save / Load ----------
+  Formato texto simples (uma informacao por linha):
+    FARMGAME-SAVE 1
+    time <segundos>
+    gold <ouro>
+    rose <0|1>
+    items <q1> ... <q12>
+    plot <x> <y> <id da planta> <tempo restante>   (uma por canteiro ocupado) }
+
+function savegame:boolean;
 var
+  f:TextFile;
+  tmp:string;
   i,j:integer;
 begin
-  if TimeToStr(Time)<>timenow then
-  begin
-       clock:= clock+1;
-       for i:=1 to 3 do
-        begin
-          for j:=1 to 3 do
-          begin
-            if garden[i,j].active then
-            begin
-              if garden[i,j].timeleft<>0 then
-              begin
-                garden[i,j].timeleft:=garden[i,j].timeleft-1;
-                statuscheck;
-              end;
-
-            end;
-          end;
-        end;
-       timenow:=TimetoStr(Time);
+  savegame:=false;
+  tmp:=savepath+'.tmp';
+  try
+    AssignFile(f,tmp);
+    Rewrite(f);
+    try
+      WRITELN(f,'FARMGAME-SAVE ',SAVEVERSION);
+      WRITELN(f,'time ',lastsec);
+      WRITELN(f,'gold ',gold);
+      WRITELN(f,'rose ',ord(rosefound));
+      WRITE(f,'items');
+      for i:=1 to length(itemlist) do WRITE(f,' ',itemlist[i].quantity);
+      WRITELN(f);
+      for i:=1 to 3 do
+        for j:=1 to 3 do
+          if garden[i,j].active then
+            WRITELN(f,'plot ',i,' ',j,' ',garden[i,j].id,' ',garden[i,j].timeleft);
+    finally
+      CloseFile(f);
+    end;
+    // grava num temporario e troca: um crash no meio nunca corrompe o save
+    if FileExists(savepath) then DeleteFile(savepath);
+    savegame:=RenameFile(tmp,savepath);
+  except
+    savegame:=false;
   end;
-  if clock>9 then
+end;
+
+// Carrega o save. Tudo e validado antes de mexer no estado do jogo:
+// se o arquivo estiver corrompido nada muda e a funcao devolve false.
+function loadgame:boolean;
+var
+  f:TextFile;
+  line:string;
+  parts:TStringArray;
+  sec,g:Int64;
+  rose:boolean;
+  qty:array[1..12] of LongInt;
+  plots:array[1..3,1..3] of record id,left:LongInt; used:boolean; end;
+  i,j,x,y,id,left:integer;
+  okheader:boolean;
+begin
+  loadgame:=false;
+  if not FileExists(savepath) then exit;
+  sec:=0; g:=0; rose:=false; okheader:=false;
+  for i:=1 to 12 do qty[i]:=itemlist[i].quantity;
+  for i:=1 to 3 do for j:=1 to 3 do plots[i,j].used:=false;
+  try
+    AssignFile(f,savepath);
+    Reset(f);
+    try
+      while not EOF(f) do
+      begin
+        READLN(f,line);
+        parts:=Trim(line).Split([' '],TStringSplitOptions.ExcludeEmpty);
+        if length(parts)=0 then continue;
+        if parts[0]='FARMGAME-SAVE' then okheader:=(length(parts)=2) and (parts[1]=IntToStr(SAVEVERSION))
+        else if (parts[0]='time') and (length(parts)=2) then sec:=StrToInt64(parts[1])
+        else if (parts[0]='gold') and (length(parts)=2) then g:=StrToInt64(parts[1])
+        else if (parts[0]='rose') and (length(parts)=2) then rose:=parts[1]='1'
+        else if (parts[0]='items') and (length(parts)=13) then
+          for i:=1 to 12 do qty[i]:=StrToInt(parts[i])
+        else if (parts[0]='plot') and (length(parts)=5) then
+        begin
+          x:=StrToInt(parts[1]); y:=StrToInt(parts[2]);
+          id:=StrToInt(parts[3]); left:=StrToInt(parts[4]);
+          if (x<1) or (x>3) or (y<1) or (y>3) or (id<1) or (id>6) or (left<0) then exit;
+          plots[x,y].used:=true; plots[x,y].id:=id; plots[x,y].left:=left;
+        end;
+      end;
+    finally
+      CloseFile(f);
+    end;
+  except
+    exit;   // arquivo ilegivel: comeca jogo novo
+  end;
+  if not okheader or (sec<0) or (g<0) then exit;
+  for i:=1 to 12 do if qty[i]<0 then exit;
+
+  // tudo ok: aplica
+  gold:=g;
+  rosefound:=rose;
+  for i:=1 to 12 do itemlist[i].quantity:=qty[i];
+  for i:=1 to 3 do
+    for j:=1 to 3 do
+      if plots[i,j].used then
+      begin
+        garden[i,j]:=croplist[plots[i,j].id];
+        if plots[i,j].left<garden[i,j].timeleft then
+          garden[i,j].timeleft:=plots[i,j].left;
+        garden[i,j].active:=true;
+      end
+      else
+        garden[i,j].active:=false;
+  // o relogio continua de onde parou
+  lastsec:=sec;
+  lastautosave:=sec;
+  starttick:=GetTickCount64-QWord(sec)*1000;
+  loadgame:=true;
+end;
+
+procedure autosave;
+var
+  sx,sy:integer;
+begin
+  lastautosave:=lastsec;
+  sx:=WhereX; sy:=WhereY;
+  gotoXY(42,10);
+  if savegame then
   begin
-    timer[4]:=inttostr(clock)[1];
-    timer[5]:=inttostr(clock)[2]
+    TextColor(DarkGray);
+    WRITE('autosaved');
   end
   else
   begin
-    timer[4]:='0';
-    timer[5]:=inttostr(clock)[1];
+    TextColor(Red);
+    WRITE('save failed');
   end;
-  gotoXY(72,10);
-  WRITE(timer);
-  if clock=60 then
-  begin
-    clock:=0;
-    timer[2]:=chr(ord(timer[2])+1);
-    if timer[2]='9' then
-    begin
-      timer[2]:='0';
-      timer[1]:=chr(ord(timer[1])+1);
-    end;
+  TextColor(White);
+  gotoXY(sx,sy);
+end;
 
-  end;
-
+procedure timecount;
+var
+  i,j,sx,sy:integer;
+  sec,delta:Int64;
+begin
+  // tempo real decorrido desde o inicio: nao depende de quantas vezes
+  // a funcao e chamada nem de delays/menus no meio
+  sec:=Int64(GetTickCount64-starttick) div 1000;
+  if sec=lastsec then exit;
+  delta:=sec-lastsec;
+  lastsec:=sec;
+  sx:=WhereX; sy:=WhereY;
+  anim:=1-anim;
+  for i:=1 to 3 do
+    for j:=1 to 3 do
+      if garden[i,j].active then
+      begin
+        if garden[i,j].timeleft>delta then
+          garden[i,j].timeleft:=garden[i,j].timeleft-delta
+        else
+          garden[i,j].timeleft:=0;
+      end;
+  statuscheck;
+  drawtimer;
+  gotoXY(sx,sy);
+  if lastsec-lastautosave>=AUTOSAVE_INTERVAL then
+    autosave;
 end;
 
 
 
 procedure initialize;
+var
+  i,j:integer;
 begin
   // Define the crops available in the game.
   anim:=0;
   rosefound:=False;
-  clock:=0;
+  gamewon:=False;
   gold:=0;
-  timer:='00:00';
+  starttick:=GetTickCount64;
+  lastsec:=0;
+  lastautosave:=0;
+  for i:=1 to 3 do
+    for j:=1 to 3 do
+      garden[i,j].active:=False;
   croplist[1].name := 'strawberry';
   croplist[1].growth := 8;
   croplist[1].harvest_ammount := 5;
@@ -1087,33 +1238,23 @@ begin
   itemlist[12].buyprice:=99999999;
   itemlist[12].quantity:=0;
   itemlist[12].color:=LightMagenta;
-
-  timecount;
 end;
 procedure opening(var gamemode:boolean);
 begin
   Textcolor(White);
   ClrScr;
-  gotoXY(1,5);
-  WRITELN('   ______          __                 _        _       __   ');
+  gotoXY(1,7);
+  WRITELN(' ________                                ______');
   delay(300);
-  WRITELN(' ." ___  |        [  |               | |      / \     [  |        ');
+  WRITELN('|_   __  |                             .'' ___  |');
   delay(300);
-  WRITELN('/ ."   \_|  ,--.   | |.--.     _ .--.\_|     / _ \     | |.--.   ');
+  WRITELN('  | |_ \_|,--.   _ .--.  _ .--..--.   / .''   \_|  ,--.   _ .--..--.  .---.');
   delay(300);
-  WRITELN('| |   ____ `"_\ :  | "/"`\ \  [ `.-. |      / ___ \    | "/"`\ \ ');
+  WRITELN('  |  _|  `''_\ : [ `/''`\][ `.-. .-. |  | |   ____ `''_\ : [ `.-. .-. |/ /__\\');
   delay(300);
-  WRITELN('\ `.___]  |// | |, |  \__/ |   | | | |    _/ /   \ \_  |  \__/ | ');
+  WRITELN(' _| |_   // | |, | |     | | | | | |  \ `.___]  |// | |, | | | | | || \__.,');
   delay(300);
-  WRITELN(' `._____." \"-;__/[__;.__."   [___||__]  |____| |____|[__;.__."  ');
-  delay(1000);
-
-  WRITELN('             ________                                             ');
-  WRITELN('            |_   __  |                                            ');
-  WRITELN('              | |_ \_|,--.   _ .--.  _ .--..--.                   ');
-  WRITELN('              |  _|  `"_\ : [ `/"`\][ `.-. .-. |                  ');
-  WRITELN('             _| |_   // | |, | |     | | | | | | ');
-  WRITELN('            |_____|  \"-;__/[___]   [___||__||__]                 ');
+  WRITELN('|_____|  \''-;__/[___]   [___||__||__]  `._____.'' \''-;__/[___||__||__]''.__.''');
   delay(1000);
 
   if gamemode then
@@ -1125,6 +1266,7 @@ begin
       WRITE('Press any key to start!');
       if Keypressed then
       begin
+        while KeyPressed do ReadKey;   // consome a tecla
         exit;
       end;
       delay(500);
@@ -1157,13 +1299,15 @@ begin
 
 
 end;
-procedure purchase(var index,ammount:integer);
+procedure purchase(index:integer; ammount:Int64);
 begin
-     if itemlist[index].buyprice*ammount <= gold then
+     if (ammount>0) and (Int64(itemlist[index].buyprice)*ammount <= gold) then
      begin
        itemlist[index].quantity:=itemlist[index].quantity + ammount;
-       gold:= gold - itemlist[index].buyprice*ammount;
+       gold:= gold - Int64(itemlist[index].buyprice)*ammount;
+       Textcolor(Green);
        WRITELN('You purchased ',ammount,' ',itemlist[index].name,' Stonks!');
+       Textcolor(White);
      end
      else
      begin
@@ -1172,15 +1316,18 @@ begin
        Textcolor(White);
      end;
      DELAY(1000);
-     update;
 end;
 procedure buy;
 var
   input,ammount:string;
-  x,y:integer;
+  n,x:integer;
+  y:Int64;
 begin
-
-
+for n:=19 to 31 do
+begin
+  gotoXY(1,n);
+  ClrEol;
+end;
 gotoXY(2,20);
 textcolor(White);
 WRITE('Store                          ');
@@ -1191,7 +1338,7 @@ WRITE('|                                                                     |')
 gotoxy(3,22);
 Textcolor(LightRed);
 WRITE('1- Strawberry Seed');
-gotoxy(23,22);
+gotoxy(25,22);
 Textcolor(Yellow);
 WRITE('5g');
 gotoxy(1,23);
@@ -1199,14 +1346,14 @@ Textcolor(White);
 WRITE('|                                                                     |');
 Textcolor(Yellow);
 gotoxy(3,23);
-WRITE('2- Corn Seed        30g');
+WRITE('2- Corn Seed          30g');
 gotoxy(1,24);
 Textcolor(White);
 WRITE('|                                                                     |');
 gotoxy(3,24);
 TextColor(LightGreen);
 WRITE('3- Watermelon Seed');
-gotoxy(23,24);
+gotoxy(25,24);
 TextColor(Yellow);
 WRITE('100g');
 gotoxy(1,25);
@@ -1215,7 +1362,7 @@ WRITELN('|                                                                     |
 gotoxy(3,25);
 TextColor(Brown);
 Write('4- Mango Seed');
-gotoxy(23,25);
+gotoxy(25,25);
 TextColor(Yellow);
 WRITE('500g');
 Textcolor(white);
@@ -1224,7 +1371,7 @@ WRITELN('|                                                                     |
 gotoxy(3,26);
 Textcolor(Magenta);
 Write('5- Passionfruit Seed');
-gotoxy(23,26);
+gotoxy(25,26);
 TextColor(Yellow);
 WRITE('7777g');
 TextColor(White);
@@ -1238,126 +1385,105 @@ gotoXY(1,30);
 
 
 WRITEln('Insert the NUMBER of the product you wish to purchase');
-readln(input);
-gotoXY(1,28);
-if input<>'0' then
+input:=Trim(readinput);
+if gamewon or (input='0') or (input='') then exit;
+if not TryStrToInt(input,n) or (n<1) or (n>5) then
 begin
+  Textcolor(Red);
+  WRITELN('Invalid product number');
+  Textcolor(White);
+  delay(1000);
+  exit;
+end;
+x:=n*2;   // indice da semente em itemlist
 WRITEln('Insert QUANTITY(type max to get the most possible)');
-WRITELN();
-readln(ammount);
-x:=strtoint(input)*2;
+ammount:=Lowercase(Trim(readinput));
+if gamewon then exit;
+if ammount='max' then
+  y:=gold div itemlist[x].buyprice
+else if not TryStrToInt64(ammount,y) or (y<1) or (y>100000) then
+begin
+  Textcolor(Red);
+  WRITELN('Invalid quantity');
+  Textcolor(White);
+  delay(1000);
+  exit;
 end;
-if input='0' then
-begin
-  update;
-end
-else if ammount='max' then
-begin
-     y:=gold div itemlist[x].buyprice;
-     purchase(x,y);
-end
-else
-begin
-     y:=strtoint(ammount);
-     purchase(x,y);
-end;
-
+purchase(x,y);
 end;
 
 
+
+procedure harvestplot(x,y:integer);
+var
+  k:integer;
+begin
+  for k:=1 to length(itemlist)-1 do
+    if itemlist[k].name=garden[x,y].name then
+    begin
+      itemlist[k].quantity:=itemlist[k].quantity+garden[x,y].harvest_ammount;
+      itemlist[k+1].quantity:=itemlist[k+1].quantity+1+random(3);  // sementes
+      clear_plot(x,y);
+      exit;
+    end;
+end;
 
 procedure harvest;
 var
-input:string;
-x,y,i,j,k,l:integer;
-invalid:boolean;
+  input:string;
+  x,y,i,j,count:integer;
 begin
-  invalid:=True;
-  while Invalid do
+  WRITELN('Where would you like to harvest    ex:3,2 ex:all');
+  input:=Lowercase(Trim(readinput));
+  if gamewon then exit;
+  if input='all' then
   begin
-
-    WRITELN('Where would you like to harvest    ex:3,2 ex:all');
-    readln(input);
-    update;
-    if input='all' then
-    begin
-      Invalid:= False;
-      l:=9;
-      for i:=1 to 3 do
-      begin
-        for j:=1 to 3 do
+    count:=0;
+    for i:=1 to 3 do
+      for j:=1 to 3 do
+        if (garden[i,j].active) AND (garden[i,j].timeleft=0) then
         begin
-          if (garden[i,j].active) AND (garden[i,j].timeleft=0) then
-          begin
-           for k:=1 to length(itemlist) do
-           begin
-             if itemlist[k].name=garden[i,j].name then
-             begin
-               itemlist[k].quantity:=itemlist[k].quantity+garden[i,j].harvest_ammount;
-               randomize;
-               x:=i;
-               y:=j;
-               itemlist[k+1].quantity:=itemlist[k+1].quantity+random(3);
-               clear_plot(x,y);
-               l:=l-1;
-
-             end;
-           end;
-          end;
-          end;
+          harvestplot(i,j);
+          count:=count+1;
         end;
-       if l=0 then
-          begin
-           WRITELN('No plots could be harvested');
-           Invalid:=False;
-           end;
-    end
+    if count=0 then
+    begin
+      TextColor(red);
+      WRITELN('No plots could be harvested');
+      TextColor(White);
+      delay(1000);
+    end;
+  end
+  else if parsecoords(input,x,y) then
+  begin
+    if (garden[x,y].active) AND (garden[x,y].timeleft=0) then
+      harvestplot(x,y)
     else
     begin
-      x:=StrToInt(trim(input)[1]);
-      y:=StrToInt(trim(input)[3]);
-      if not(((x<>1) and (x<>2) and (x<>3))OR((y<>1) AND (y<>2) AND (y<>3))) THEN
-      begin
-      if (garden[x,y].active) AND (garden[x,y].timeleft=0) then
-      begin
-         for i:=1 to length(itemlist) do
-         begin
-           if itemlist[i].name=garden[x,y].name then
-           begin
-             itemlist[i].quantity:=itemlist[i].quantity+garden[x,y].harvest_ammount;
-             randomize;
-             itemlist[i+1].quantity:=itemlist[i+1].quantity+1+random(3);
-             clear_plot(x,y);
-             invalid:= False;
-           end;
-         end;
-      end
-      else
-      begin
-        TextColor(red);
-        WRITELN('You cant harvest this plot');
-        Delay(1000);
-        invalid:= False;
-        update;
-        exit;
-      end;
-    end
-    else
-       begin
-         WRITELN('Invalid entry, try using a x,y format or "all"');
-        end;
-     end;
+      TextColor(red);
+      WRITELN('You cant harvest this plot');
+      TextColor(White);
+      Delay(1000);
+    end;
+  end
+  else
+  begin
+    TextColor(red);
+    WRITELN('Invalid entry, try using a x,y format or "all"');
+    TextColor(White);
+    Delay(1000);
   end;
 end;
 
 procedure sell;
 var
-total:integer;
+total:Int64;
+i:integer;
 begin
    total:=0;
    for i:=1 to length(itemlist) do
    begin
-     if not(itemlist[i].name.Contains('seed')) then
+     if not Contains(itemlist[i].name,'seed') then
      begin
          total:=total + itemlist[i].quantity*itemlist[i].sellprice;
          itemlist[i].quantity:=0;
@@ -1368,80 +1494,92 @@ begin
    WRITELN('You made ',total,'$ selling your crops!Stonks!');
    delay(1000);
    gold:=gold+total;
-   update;
 end;
+
+var
+  c:char;
+  loaded:boolean;
 
 procedure player_input;
 var
   input:string;
-  invalid:boolean;
 begin
-    timecount;
     textcolor(white);
-    invalid:=True;
     gotoXY(1,18);
-    while invalid do
+    input:=Lowercase(Trim(readinput));
+    if gamewon or (input='') then exit;
+    if (input='plant') or (input='1') then
+      planting
+    else if (input='harvest') or (input='2') then
+      harvest
+    else if (input='sell') or (input='3') then
+      sell
+    else if (input='buy') or (input='4') then
+      buy
+    else if (input='quit') or (input='5') then
     begin
-      readln(input);
-      if (Lowercase(Trim(input))='plant')OR(input=Lowercase(Trim('1'))) then
-      begin
-        planting;
-        invalid:=False;
-      end
-        else if (Lowercase(Trim(input))='harvest')OR(input=Lowercase(Trim('2'))) then
-        begin
-         harvest;
-        invalid:=False;
-        end
-          else if (Lowercase(Trim(input))='sell')OR(input=Lowercase(Trim('3'))) then
-          begin
-           sell;
-          invalid:=False;
-          end
-          else if (Lowercase(Trim(input))='buy')OR(input=Lowercase(Trim('4'))) then
-          begin
-               buy;
-          end
-            else if (Lowercase(Trim(input))='quit')OR(input=Lowercase(Trim('5'))) then
-            begin
-             gameloop:=False;
-             opening(gameloop);
-             invalid:=False;
-            end
-              else
-              begin
-                gotoXY(1,16);
-                WRITELN('Invalid Input, please try again');
-                gotoXY(1,18);
-                gotoXY(1,18);
-                invalid:=False;
-              end;
-		update;
+      savegame;
+      gameloop:=False;
+      opening(gameloop);
+      exit;
+    end
+    else
+    begin
+      update;
+      gotoXY(1,16);
+      TextColor(Red);
+      WRITE('Invalid Input, please try again');
+      TextColor(White);
+      exit;
     end;
+    update;
 end;
 
-
-
-
-
-
-
-
 begin
+  randomize;
   initialize;
   CursorOff;
   gameloop:=True;
   opening(gameloop);
+  starttick:=GetTickCount64;   // o relogio comeca quando a partida comeca
+  lastsec:=0;
+  lastautosave:=0;
+  loaded:=false;
+  c:='N';
+  if FileExists(savepath) then
+  begin
+    TextColor(White);
+    gotoXY(20,23);
+    WRITE('Save found! Press C to continue or N for a new game');
+    repeat
+      c:=UpCase(ReadKey);
+    until c in ['C','N'];
+    if c='C' then
+      loaded:=loadgame;
+  end;
   update;
+  if loaded then
+  begin
+    gotoXY(1,16);
+    TextColor(Green);
+    WRITE('Welcome back! Save loaded.');
+    TextColor(White);
+  end
+  else if c='C' then
+  begin
+    gotoXY(1,16);
+    TextColor(Red);
+    WRITE('Save file is damaged, starting a new game.');
+    TextColor(White);
+  end;
 
   While gameloop do
   begin
-    timecount;
-    gotoXY(1,18);
-    if keypressed then
-    begin
     player_input;
-    end;
+    if gamewon and gameloop then
+      victory;
   end;
+  CursorOn;
+  NormVideo;
+  ClrScr;
 end.
-
