@@ -14,3 +14,7 @@ farmgame
 farmgame.sav
 farmgame.sav.tmp
 farmgame.won
+
+# browser build output
+web/build/
+web/dist/

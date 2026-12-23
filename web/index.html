@@ -1,0 +1,23 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Farm Game</title>
+  <link rel="stylesheet" href="farmgame.css">
+  <style>
+    body { margin: 0; min-height: 100vh; background: #0b0c0f; color: #c8c8c3;
+           font-family: system-ui, sans-serif; display: flex; flex-direction: column; align-items: center; }
+    main { padding: 24px 16px; text-align: center; }
+    p { color: #8b909a; font-size: 14px; }
+  </style>
+</head>
+<body>
+  <main>
+    <div id="farmgame-screen" class="farm-screen" tabindex="-1" aria-label="Farm Game terminal"></div>
+    <p>Click the terminal, then play with your keyboard. Your progress is saved in this browser.</p>
+  </main>
+  <script src="farmgame.js"></script>
+  <script>rtl.run();</script>
+</body>
+</html>

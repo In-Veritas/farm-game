@@ -9,10 +9,16 @@
 </p>
 
 <p align="center">
+  <a href="https://gabrielverite.com/farm-game/"><b>Play in the browser</b></a> ·
   <a href="https://github.com/In-Veritas/farm-game/releases/latest"><b>Download</b></a> ·
   <a href="#how-to-play">How to play</a> ·
   <a href="#building-from-source">Build</a>
 </p>
+
+Farm Game was one of my first projects in college. It brings together things
+I love: plants and botany, farming games, and ASCII art. I wrote it in Pascal
+using Lazarus, and years later I came back to it to fix its bugs, add saving
+and make it playable in the browser.
 
 <p align="center">
   <img src="docs/img/opening.gif" alt="The game's opening: the Farm Game title appears line by line, then 'Press any key to start!' blinks" width="480">
@@ -88,7 +94,11 @@ The game **saves automatically every 60 seconds** of play. The text
 
 ## Running
 
-Get the latest version from the
+**In the browser:** play it at
+[gabrielverite.com/farm-game](https://gabrielverite.com/farm-game/). It's the
+same game, compiled to JavaScript. Your farm is saved in the browser.
+
+**On your computer:** get the latest version from the
 [releases page](https://github.com/In-Veritas/farm-game/releases/latest):
 
 - **Windows:** download `farmgame.exe` and double-click it, or run it from a terminal.
@@ -114,9 +124,35 @@ lazbuild --os=win64 --cpu=x86_64 farmgame.lpi      # Windows build (needs win64 
 fpc -O2 -Cr -Co farmgame.lpr
 ```
 
+### Browser version
+
+The browser version is built from the same `farmgame.lpr` with
+[pas2js](https://wiki.freepascal.org/pas2js), which compiles Pascal to JavaScript:
+
+```sh
+python3 web/build.py --pas2js /path/to/pas2js    # writes web/dist/
+```
+
+- `web/crt.pas` replaces the terminal `crt` unit. It draws the screen in a
+  100 × 34 character grid on the page and reads the keyboard.
+- A browser can't pause while it waits for a key or a delay. `web/build.py`
+  finds every routine that waits and compiles it as `async`, with `await` at
+  each call. The game code itself doesn't change.
+- Saves go to the browser's `localStorage` instead of a file. The only code
+  that differs between the two versions is in the `{$IFDEF PAS2JS}` blocks.
+
+To try it locally, open `web/dist/index.html` in a browser.
+
+### Release options
+
 Release builds use `-O2` and remove debug symbols. They keep range and overflow
 checks on, so a bug stops the game with an error message instead of corrupting
 memory.
+
+## Changes in 2.2
+
+- Farm Game can be played in the browser, built from the same source with pas2js.
+- Fixed the input area scrolling the whole screen in terminals narrower than 108 columns.
 
 ## Changes in 2.1
 

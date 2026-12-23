@@ -1,6 +1,18 @@
 program FarmGame;
 {$mode objfpc}{$H+}
-uses crt,sysutils;
+{ Compila com Free Pascal/Lazarus (terminal) e com pas2js (navegador,
+  ver web/). No navegador, a unit crt e a de web/crt.pas. }
+uses
+  {$IFDEF PAS2JS}JS, Web, {$ENDIF}
+  crt, sysutils;
+type
+  {$IFDEF PAS2JS}
+  TBig = NativeInt;     // inteiros de 53 bits do JavaScript bastam
+  {$ELSE}
+  TBig = Int64;
+  {$ENDIF}
+  TWords = array of string;
+  TPlotSave = record id,left:LongInt; used:boolean; end;   // canteiro lido do save
 type
   crop = record
       name: string;
@@ -30,11 +42,11 @@ var
   croplist:array[1..6] of crop;
   itemlist:array[1..12] of item;
   bag:array[1..10] of item;
-  starttick:QWord;      // momento em que a partida comecou (ms)
-  lastsec:Int64;        // ultimo segundo ja processado
-  lastautosave:Int64;   // segundo em que o ultimo autosave foi feito
+  starttick:TBig;      // momento em que a partida comecou (ms)
+  lastsec:TBig;        // ultimo segundo ja processado
+  lastautosave:TBig;   // segundo em que o ultimo autosave foi feito
   anim:integer;
-  gold:Int64;
+  gold:TBig;
   gamewon:boolean;
 
 const
@@ -48,28 +60,152 @@ procedure statuscheck; forward;
 procedure opening(var gamemode:boolean); forward;
 procedure timecount; forward;
 
-function savepath:string;
+{ ---------- Plataforma ----------
+  Tudo que muda entre o terminal (Free Pascal) e o navegador (pas2js) fica
+  aqui: relogio e onde o save e guardado. No terminal o save e um arquivo
+  ao lado do executavel; no navegador fica no localStorage. }
+
+function nowms:TBig;
 begin
-  savepath:=ExtractFilePath(ParamStr(0))+SAVEFILE;
+{$IFDEF PAS2JS}
+  nowms:=TJSDate.now;
+{$ELSE}
+  nowms:=GetTickCount64;
+{$ENDIF}
 end;
 
-function wonpath:string;
-begin
-  wonpath:=ExtractFilePath(ParamStr(0))+WONFILE;
-end;
-
-procedure markwon;
+{$IFDEF PAS2JS}
+function storeexists(const name:string):boolean;
 var
-  f:TextFile;
+  v:JSValue;
+begin
+  v:=window.localStorage.getItem(name);
+  storeexists:=not isNull(v) and not isUndefined(v);
+end;
+
+function storeread(const name:string; out text:string):boolean;
+var
+  v:JSValue;
+begin
+  text:='';
+  v:=window.localStorage.getItem(name);
+  if not isNull(v) and isString(v) then
+  begin
+    text:=string(v);
+    storeread:=true;
+  end
+  else
+    storeread:=false;
+end;
+
+function storewrite(const name,text:string):boolean;
 begin
   try
-    AssignFile(f,wonpath);
-    Rewrite(f);
-    WRITELN(f,'The Crystal Rose was found.');
-    CloseFile(f);
+    window.localStorage.setItem(name,text);
+    storewrite:=true;
   except
-    // sem permissao de escrita: so a abertura nao muda
+    storewrite:=false;   // armazenamento cheio ou bloqueado
   end;
+end;
+
+procedure storedelete(const name:string);
+begin
+  window.localStorage.removeItem(name);
+end;
+{$ELSE}
+function storepath(const name:string):string;
+begin
+  storepath:=ExtractFilePath(ParamStr(0))+name;
+end;
+
+function storeexists(const name:string):boolean;
+begin
+  storeexists:=FileExists(storepath(name));
+end;
+
+function storeread(const name:string; out text:string):boolean;
+var
+  f:TextFile;
+  line:string;
+begin
+  storeread:=false;
+  text:='';
+  try
+    AssignFile(f,storepath(name));
+    Reset(f);
+    try
+      while not EOF(f) do
+      begin
+        READLN(f,line);
+        text:=text+line+#10;
+      end;
+    finally
+      CloseFile(f);
+    end;
+    storeread:=true;
+  except
+    storeread:=false;
+  end;
+end;
+
+// grava num temporario e troca: um crash no meio nunca corrompe o arquivo
+function storewrite(const name,text:string):boolean;
+var
+  f:TextFile;
+  tmp:string;
+begin
+  storewrite:=false;
+  tmp:=storepath(name)+'.tmp';
+  try
+    AssignFile(f,tmp);
+    Rewrite(f);
+    try
+      WRITE(f,text);
+    finally
+      CloseFile(f);
+    end;
+    if FileExists(storepath(name)) then DeleteFile(storepath(name));
+    storewrite:=RenameFile(tmp,storepath(name));
+  except
+    storewrite:=false;
+  end;
+end;
+
+procedure storedelete(const name:string);
+begin
+  if FileExists(storepath(name)) then DeleteFile(storepath(name));
+end;
+{$ENDIF}
+
+procedure markwon;
+begin
+  storewrite(WONFILE,'The Crystal Rose was found.'+#10);
+end;
+
+// divide uma linha em palavras separadas por espacos
+function splitwords(const s:string):TWords;
+var
+  i,n:integer;
+  w:string;
+  r:TWords;
+begin
+  n:=0;
+  w:='';
+  SetLength(r,0);
+  for i:=1 to length(s)+1 do
+    if (i>length(s)) or (s[i]=' ') or (s[i]=#9) or (s[i]=#13) then
+    begin
+      if w<>'' then
+      begin
+        n:=n+1;
+        SetLength(r,n);
+        r[n-1]:=w;
+        w:='';
+      end;
+    end
+    else
+      w:=w+s[i];
+  splitwords:=r;
 end;
 
 function Contains(const s,sub:string):boolean;
@@ -184,18 +320,7 @@ begin
   Textcolor(White);
   gotoXY(1,17);
   WRITELN('Type here:                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
-  WRITELN('                                                                                                            ');
+  // (a tela ja foi limpa pelo ClrScr acima)
   gotoxy(40,25);
   Textcolor(Magenta);
   WRITE('There''s a rumor going around of a Crystal Rose');
@@ -909,9 +1034,9 @@ begin
             WRITELN('/   )      |        \ (_ o _) /\      /      |   ||  |    |  | \        /  ');
             WRITELN('`---"      `--------`".(_,_)."  `-..-"       "---""--"    "--"  `"-...-"   ');
             while KeyPressed do ReadKey;
-            readln();
+            while not (ReadKey in [#13,#10]) do ;   // espera o Enter
             // partida terminada: o proximo jogo comeca do zero
-            if FileExists(savepath) then DeleteFile(savepath);
+            storedelete(SAVEFILE);
             markwon;
             gameloop:=false;
             opening(gameloop);
@@ -989,65 +1114,52 @@ end;
 
 function savegame:boolean;
 var
-  f:TextFile;
-  tmp:string;
+  t:string;
   i,j:integer;
 begin
-  savegame:=false;
-  tmp:=savepath+'.tmp';
-  try
-    AssignFile(f,tmp);
-    Rewrite(f);
-    try
-      WRITELN(f,'FARMGAME-SAVE ',SAVEVERSION);
-      WRITELN(f,'time ',lastsec);
-      WRITELN(f,'gold ',gold);
-      WRITELN(f,'rose ',ord(rosefound));
-      WRITE(f,'items');
-      for i:=1 to length(itemlist) do WRITE(f,' ',itemlist[i].quantity);
-      WRITELN(f);
-      for i:=1 to 3 do
-        for j:=1 to 3 do
-          if garden[i,j].active then
-            WRITELN(f,'plot ',i,' ',j,' ',garden[i,j].id,' ',garden[i,j].timeleft);
-    finally
-      CloseFile(f);
-    end;
-    // grava num temporario e troca: um crash no meio nunca corrompe o save
-    if FileExists(savepath) then DeleteFile(savepath);
-    savegame:=RenameFile(tmp,savepath);
-  except
-    savegame:=false;
-  end;
+  t:='FARMGAME-SAVE '+IntToStr(SAVEVERSION)+#10
+    +'time '+IntToStr(lastsec)+#10
+    +'gold '+IntToStr(gold)+#10
+    +'rose '+IntToStr(ord(rosefound))+#10
+    +'items';
+  for i:=1 to length(itemlist) do t:=t+' '+IntToStr(itemlist[i].quantity);
+  t:=t+#10;
+  for i:=1 to 3 do
+    for j:=1 to 3 do
+      if garden[i,j].active then
+        t:=t+'plot '+IntToStr(i)+' '+IntToStr(j)+' '+IntToStr(garden[i,j].id)+' '
+            +IntToStr(garden[i,j].timeleft)+#10;
+  savegame:=storewrite(SAVEFILE,t);
 end;
 
 // Carrega o save. Tudo e validado antes de mexer no estado do jogo:
 // se o arquivo estiver corrompido nada muda e a funcao devolve false.
 function loadgame:boolean;
 var
-  f:TextFile;
-  line:string;
-  parts:TStringArray;
-  sec,g:Int64;
+  text,line:string;
+  parts:TWords;
+  p:integer;
+  sec,g:TBig;
   rose:boolean;
   qty:array[1..12] of LongInt;
-  plots:array[1..3,1..3] of record id,left:LongInt; used:boolean; end;
+  plots:array[1..3,1..3] of TPlotSave;
   i,j,x,y,id,left:integer;
   okheader:boolean;
 begin
   loadgame:=false;
-  if not FileExists(savepath) then exit;
+  if not storeread(SAVEFILE,text) then exit;
   sec:=0; g:=0; rose:=false; okheader:=false;
   for i:=1 to 12 do qty[i]:=itemlist[i].quantity;
   for i:=1 to 3 do for j:=1 to 3 do plots[i,j].used:=false;
   try
-    AssignFile(f,savepath);
-    Reset(f);
-    try
-      while not EOF(f) do
+    begin
+      while text<>'' do
       begin
-        READLN(f,line);
-        parts:=Trim(line).Split([' '],TStringSplitOptions.ExcludeEmpty);
+        p:=Pos(#10,text);
+        if p=0 then p:=length(text)+1;
+        line:=Copy(text,1,p-1);
+        Delete(text,1,p);
+        parts:=splitwords(line);
         if length(parts)=0 then continue;
         if parts[0]='FARMGAME-SAVE' then okheader:=(length(parts)=2) and (parts[1]=IntToStr(SAVEVERSION))
         else if (parts[0]='time') and (length(parts)=2) then sec:=StrToInt64(parts[1])
@@ -1063,8 +1175,6 @@ begin
           plots[x,y].used:=true; plots[x,y].id:=id; plots[x,y].left:=left;
         end;
       end;
-    finally
-      CloseFile(f);
     end;
   except
     exit;   // arquivo ilegivel: comeca jogo novo
@@ -1090,7 +1200,7 @@ begin
   // o relogio continua de onde parou
   lastsec:=sec;
   lastautosave:=sec;
-  starttick:=GetTickCount64-QWord(sec)*1000;
+  starttick:=nowms-TBig(sec)*1000;
   loadgame:=true;
 end;
 
@@ -1118,11 +1228,11 @@ end;
 procedure timecount;
 var
   i,j,sx,sy:integer;
-  sec,delta:Int64;
+  sec,delta:TBig;
 begin
   // tempo real decorrido desde o inicio: nao depende de quantas vezes
   // a funcao e chamada nem de delays/menus no meio
-  sec:=Int64(GetTickCount64-starttick) div 1000;
+  sec:=TBig(nowms-starttick) div 1000;
   if sec=lastsec then exit;
   delta:=sec-lastsec;
   lastsec:=sec;
@@ -1155,7 +1265,7 @@ begin
   rosefound:=False;
   gamewon:=False;
   gold:=0;
-  starttick:=GetTickCount64;
+  starttick:=nowms;
   lastsec:=0;
   lastautosave:=0;
   for i:=1 to 3 do
@@ -1345,7 +1455,7 @@ var
   k,frame:integer;
   won:boolean;
 begin
-  won:=FileExists(wonpath);
+  won:=storeexists(WONFILE);
   Textcolor(White);
   ClrScr;
   gotoXY(1,7);
@@ -1401,12 +1511,12 @@ begin
 
 
 end;
-procedure purchase(index:integer; ammount:Int64);
+procedure purchase(index:integer; ammount:TBig);
 begin
-     if (ammount>0) and (Int64(itemlist[index].buyprice)*ammount <= gold) then
+     if (ammount>0) and (TBig(itemlist[index].buyprice)*ammount <= gold) then
      begin
        itemlist[index].quantity:=itemlist[index].quantity + ammount;
-       gold:= gold - Int64(itemlist[index].buyprice)*ammount;
+       gold:= gold - TBig(itemlist[index].buyprice)*ammount;
        Textcolor(Green);
        WRITELN('You purchased ',ammount,' ',itemlist[index].name,' Stonks!');
        Textcolor(White);
@@ -1423,7 +1533,7 @@ procedure buy;
 var
   input,ammount:string;
   n,x:integer;
-  y:Int64;
+  y:TBig;
 begin
 for n:=19 to 31 do
 begin
@@ -1579,7 +1689,7 @@ end;
 
 procedure sell;
 var
-total:Int64;
+total:TBig;
 i:integer;
 begin
    total:=0;
@@ -1637,18 +1747,21 @@ begin
     update;
 end;
 
+procedure run;
 begin
+  {$IFNDEF PAS2JS}
   randomize;
+  {$ENDIF}
   initialize;
   CursorOff;
   gameloop:=True;
   opening(gameloop);
-  starttick:=GetTickCount64;   // o relogio comeca quando a partida comeca
+  starttick:=nowms;   // o relogio comeca quando a partida comeca
   lastsec:=0;
   lastautosave:=0;
   loaded:=false;
   c:='N';
-  if FileExists(savepath) then
+  if storeexists(SAVEFILE) then
   begin
     TextColor(White);
     gotoXY(20,23);
@@ -1684,4 +1797,8 @@ begin
   CursorOn;
   NormVideo;
   ClrScr;
+end;
+
+begin
+  run;
 end.
